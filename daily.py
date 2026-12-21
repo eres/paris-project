@@ -97,6 +97,10 @@ class Daily:
                 else:
                     row.pop('job', None)
                     logging.info('Changed in same status, awaiting new transition: %s', ident)
+        edition = {str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in paths
+                   if get_note_status(p) == 'done'}
+        if edition and self.state.get('edition') != edition:
+            self.state.update(edition=edition, map_due=True)
         self.state['initialized'] = True
         if json.dumps(self.state, sort_keys=True) != before:
             self.save()
@@ -154,7 +158,6 @@ class Daily:
                     row['published'] = row['fr']
                 elif job == 'translate':
                     self.translate(p, row)
-                    self.state['map_due'] = True
                 else:
                     raise ValueError('Unknown job')
                 if job == 'translate':
@@ -169,7 +172,7 @@ class Daily:
             return
         if self.state.get('map_due') and now >= self.retry.get('map', 0):
             try:
-                subprocess.run([sys.executable, str(ROOT/'literary_map.py'), str(self.vault)],
+                subprocess.run([sys.executable, str(ROOT/'atlas.py'), str(self.vault)],
                                check=True, timeout=1800)
                 self.state.pop('map_due')
                 self.save()
