@@ -50,8 +50,10 @@ def link(name):
 
 def render(vault, folder):
     docs = list(corpus(vault))
-    if not docs:
-        raise ValueError('No Done notes')
+    if folder.is_symlink():
+        raise ValueError('Unsafe atlas path')
+    if not docs and not folder.exists():
+        return {}
     inventory = {name:[] for name,_,_ in docs}
     files = {}
     index = ['# Vasos comunicantes',f'{len(docs)} notas terminadas. Las coincidencias son pistas de lectura. Las interpretaciones son hipótesis.','## Motivos']
@@ -70,7 +72,7 @@ def render(vault, folder):
                 return next((m for m in matches if x in m[2].lower() and y in m[2].lower()),None)
             pair = find(a,b), find(c,d)
             if all(pair) and pair[0][0]!=pair[1][0]:
-                lines += ['## '+link(pair[0][0])+' ↔ '+link(pair[1][0]),reading]
+                lines += ['## Hipótesis · '+link(pair[0][0])+' ↔ '+link(pair[1][0]),reading]
                 for name,i,s in pair:
                     lines.append(f'> {s}\n>\n> {link(name)} · línea {i}')
         lines += ['## Pasajes para contrastar']
@@ -83,20 +85,31 @@ def render(vault, folder):
     for name,refs in inventory.items():
         index.append(link(name)+' → '+(' · '.join(refs) or 'Sin coincidencias compartidas'))
     files['Vasos comunicantes'] = index
+    for old in folder.glob('*.md'):
+        if old.is_symlink():
+            raise ValueError('Unsafe atlas file')
+        content = old.read_bytes()
+        if content.startswith(MARK.encode()):
+            header, _, payload = content.partition(b'\n')
+            if header != (MARK + ' <!-- ' + digest(payload) + ' -->').encode():
+                raise ValueError('Check existing or edited atlas file: '+old.name)
     for name,lines in files.items():
         path = folder/(name+'.md')
-        if path.exists() and not path.read_text().startswith(MARK):
+        if path.is_symlink() or path.exists() and not path.read_text().startswith(MARK):
             raise ValueError('Existing author file: '+name)
-        data = (MARK+'\n'+'\n\n'.join(lines)+'\n').encode()
+        payload = ('\n\n'.join(lines)+'\n').encode()
+        data = (MARK + ' <!-- ' + digest(payload) + ' -->\n').encode() + payload
         if not path.exists() or path.read_bytes()!=data:
             atomic(path,data)
     for p in folder.glob('*.md'):
         if p.stem not in files and p.read_text().startswith(MARK):
-            p.replace(p.with_suffix('.md.previous'))
+            p.replace(p.with_suffix('.md.'+digest(p.read_bytes())+'.previous'))
     return inventory
 
 
 if __name__ == '__main__':
     vault = Path(sys.argv[1]).resolve()
     dest = Path(sys.argv[2]) if len(sys.argv)>2 else vault/'10 Literary Map/Vasos'
+    if len(sys.argv) == 2 and dest.resolve() != dest:
+        raise ValueError('Unsafe atlas directory')
     render(vault,dest)

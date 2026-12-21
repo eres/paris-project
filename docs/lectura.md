@@ -5,6 +5,8 @@ Trabaja desde el repositorio instalado con Python del proyecto. El lector no esc
 ```bash
 V="$HOME/Documents/Obsidian Vault/Notre-Paris"
 PY="$HOME/dev/paris-project-watchdog/.venv/bin/python"
+[[ -d "$V" ]] || V="$HOME/Documents/Obsidian Vaults/Notre-Paris"
+[[ -x "$PY" ]] || PY="$HOME/dev/notre-paris-agent/.venv/bin/python"
 "$PY" reader.py "$V" --echoes 4
 "$PY" reader.py "$V" --find "ventana"
 "$PY" reader.py "$V" --motif "El aire compartido"

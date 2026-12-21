@@ -1,5 +1,6 @@
 """Durable local supervisor. No model or network calls on initial inventory."""
 import fcntl
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from publish import Notion, body
-from watch_vault import WATCH_DIRS, get_note_status, VaultHandler
+from watch_vault import WATCH_DIRS, get_note_status
 
 ROOT = Path(__file__).resolve().parent
 
@@ -34,17 +35,31 @@ def atomic(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def output_dir(vault, name):
+    folder = vault / name
+    if folder.resolve() != vault.resolve() / name:
+        raise ValueError('Unsafe output directory')
+    return folder
 
 
 def sources(vault):
     for folder in sorted(WATCH_DIRS):
         for path in sorted((vault / folder).rglob('*.md')):
+            if path.name.endswith(('.fr.md','.proofread.md','.editorial.md')):
+                continue
             if not path.is_symlink() and path.resolve().is_relative_to(vault.resolve()):
                 yield path
 
 
 def target(vault, stem):
-    folder = vault / '12 French'
+    folder = output_dir(vault, '12 French')
     variants = {}
     for p in folder.glob('*.fr.md'):
         title, numbered = re.subn(r'^\d+\.\s+', '', p.name[:-6])
@@ -61,12 +76,13 @@ class Daily:
         self.file = home / 'state.json'
         self.state = json.loads(self.file.read_text()) if self.file.exists() else {}
         self.notes = self.state.setdefault('notes', {})
-        self.review = VaultHandler(vault, ROOT/'proofread_note.py', ROOT/'translate_note_fr.py',
-                                   ROOT/'editorial_review.py', ROOT/'literary_map.py')
         self.retry = {}
+        self.dirty = False
 
     def save(self):
+        self.dirty = True
         atomic(self.file, json.dumps(self.state, ensure_ascii=False, sort_keys=True).encode())
+        self.dirty = False
 
     def scan(self, now):
         initial = not self.state.get('initialized')
@@ -74,16 +90,36 @@ class Daily:
         if not paths:
             raise RuntimeError('Vault missing or empty')
         before = json.dumps(self.state, sort_keys=True)
+        present = {str(p.relative_to(self.vault)) for p in paths}
+        edition = {}
         for p in paths:
+            raw = p.read_bytes()
             status = get_note_status(p)
+            if raw != p.read_bytes():
+                raise RuntimeError('Unstable source')
             if not status:
                 continue
             ident = str(p.relative_to(self.vault))
-            sig = digest(p.read_bytes())
+            sig = digest(raw)
+            if status == 'done':
+                edition[ident] = sig
+            inode = p.stat().st_ino
+            if ident not in self.notes:
+                moved = [k for k,r in self.notes.items() if k not in present and
+                         (r['sig'] == sig or r.get('inode') == inode)]
+                if len(moved) == 1:
+                    old = moved[0]
+                    row = self.notes[ident] = self.notes.pop(old)
+                    if key(Path(old).stem) != key(p.stem):
+                        row['renamed_from'] = old
+                        logging.warning('Check renamed note before publishing: %s', ident)
+                elif len(moved) > 1:
+                    logging.error('Ambiguous move: %s', ident)
+                    continue
             row = self.notes.setdefault(ident, {})
             if row.get('status') != status:
-                binding = {k:row[k] for k in ('page','creating','published') if k in row}
-                row.clear()
+                binding = {k:row[k] for k in ('page','creating','published','renamed_from','number','unbound') if k in row}
+                row = self.notes[ident] = {}
                 row.update(binding)
                 row.update(status=status, sig=sig)
                 if status in ('done', 'ready_for_review') and not (
@@ -93,37 +129,85 @@ class Daily:
             elif row['sig'] != sig:
                 row['sig'] = sig
                 if row.get('job') in ('translate', 'review'):
+                    row.pop('prepared', None)
                     row['due'] = now+5
                 else:
                     row.pop('job', None)
                     logging.info('Changed in same status, awaiting new transition: %s', ident)
-        edition = {str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in paths
-                   if get_note_status(p) == 'done'}
-        if edition and self.state.get('edition') != edition:
+            row['inode'] = inode
+        if self.state.get('edition') != edition:
             self.state.update(edition=edition, map_due=True)
         self.state['initialized'] = True
-        if json.dumps(self.state, sort_keys=True) != before:
+        if self.dirty or json.dumps(self.state, sort_keys=True) != before:
             self.save()
         return paths
+
+    def run_model(self, script, p, dest, row):
+        expected = row['sig']
+        original = p.read_bytes()
+        if digest(original) != expected:
+            raise ValueError('Changed before inference')
+        snapshot = dest.parent/'source.md'
+        atomic(snapshot, original)
+        # Only the supervisor mutates state. Keep observing during slow jobs.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(subprocess.run,
+                               [sys.executable, str(ROOT/script), str(snapshot), '--output', str(dest)],
+                               check=True, timeout=1800, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            while not wait([task], timeout=1).done:
+                self.scan(time.time())
+            task.result()
+        if (self.notes.get(str(p.relative_to(self.vault))) is not row or
+                row['sig'] != expected or digest(p.read_bytes()) != expected):
+            raise ValueError('Obsolete inference')
+
+    def review(self, p, row):
+        with tempfile.TemporaryDirectory(dir=self.home) as tmp:
+            for script, folder, suffix in (
+                ('proofread_note.py','11 Proofread','.proofread.md'),
+                ('editorial_review.py','13 Editorial Review','.editorial.md')):
+                dest = output_dir(self.vault, folder)/(p.stem+suffix)
+                old = dest.read_bytes() if dest.exists() else None
+                draft = Path(tmp)/dest.name
+                self.run_model(script, p, draft, row)
+                data = draft.read_bytes()
+                if not data.strip() or (dest.read_bytes() if dest.exists() else None) != old:
+                    raise ValueError('Empty review or concurrent edit')
+                if old is not None:
+                    atomic(self.home/'versions'/digest(old)/dest.name, old)
+                atomic(dest, data)
 
     def translate(self, p, row):
         out = target(self.vault, p.stem)
         old = out.read_bytes() if out.exists() else None
-        with tempfile.TemporaryDirectory(dir=self.home) as tmp:
-            draft = Path(tmp)/'translation.md'
-            subprocess.run([sys.executable, str(ROOT/'translate_note_fr.py'), str(p),
-                            '--output', str(draft)], check=True, timeout=1800)
-            data = draft.read_bytes()
-            if not data.strip() or digest(p.read_bytes()) != row['sig']:
-                raise ValueError('Empty output or source changed')
-            if (out.read_bytes() if out.exists() else None) != old:
-                raise ValueError('French version changed during translation')
-            body(data)
-            if old is not None:
-                row.setdefault('published',digest(old))
-                atomic(self.home/'versions'/digest(old)/out.name, old)
+        if 'prepared' not in row:
+            with tempfile.TemporaryDirectory(dir=self.home) as tmp:
+                draft = Path(tmp)/'translation.md'
+                self.run_model('translate_note_fr.py', p, draft, row)
+                data = draft.read_bytes()
+                body(data)
+                if target(self.vault, p.stem) != out or (
+                        out.read_bytes() if out.exists() else None) != old:
+                    raise ValueError('French version changed during translation')
+                if old is not None:
+                    if 'published' not in row and 'unbound' not in row:
+                        row['published'] = digest(old)
+                    atomic(self.home/'versions'/digest(old)/out.name, old)
+                elif 'page' not in row:
+                    row['unbound'] = True
+                atomic(self.home/'versions'/digest(data)/out.name, data)
+                row['prepared'] = [out.name, digest(old) if old is not None else None, digest(data)]
+                self.save()
+        name, prior, new = row['prepared']
+        data = (self.home/'versions'/new/name).read_bytes()
+        if (out.name != name or digest(data) != new or digest(p.read_bytes()) != row['sig']
+                or (digest(out.read_bytes()) if out.exists() else None) not in (prior, new)):
+            raise ValueError('Translation recovery conflict')
+        if data != old:
             atomic(out, data)
-            row['fr'] = digest(data)
+        row['fr'] = new
+        del row['prepared']
 
     def tick(self, now):
         paths = self.scan(now)
@@ -132,6 +216,7 @@ class Daily:
             ident = str(p.relative_to(self.vault))
             row = self.notes.get(ident, {})
             job = row.get('job')
+            signature = row.get('sig')
             if not job or max(row['due'], self.retry.get(ident, 0)) > now:
                 continue
             try:
@@ -140,9 +225,10 @@ class Daily:
                 if get_note_status(p) != row['status'] or digest(p.read_bytes()) != row['sig']:
                     continue
                 if job == 'review':
-                    if not self.review.run_review_pipeline(p):
-                        raise RuntimeError('Review failed')
+                    self.review(p, row)
                 elif job == 'publish':
+                    if row.get('renamed_from'):
+                        raise ValueError('Verify page identity after rename')
                     out = target(self.vault, p.stem)
                     data = out.read_bytes()
                     if digest(data) != row['fr']:
@@ -154,8 +240,12 @@ class Daily:
                     parent = os.environ.get('NOTRE_PARIS_PARENT')
                     if not parent:
                         raise RuntimeError('Notion not configured')
-                    Notion(parent).sync(p.stem, body(data), previous, row, self.save)
+                    api = Notion(parent)
+                    api.guard = lambda: (p.exists() and digest(p.read_bytes()) == signature
+                                             and out.read_bytes() == data)
+                    api.sync(p.stem, body(data), previous, row, self.save)
                     row['published'] = row['fr']
+                    row.pop('unbound', None)
                 elif job == 'translate':
                     self.translate(p, row)
                 else:
@@ -168,7 +258,8 @@ class Daily:
                 logging.info('%s complete %s', job, ident)
             except Exception:
                 logging.exception('%s pending %s', job, ident)
-                self.retry[ident] = now + 300
+                if self.notes.get(ident) is row and row.get('sig') == signature:
+                    self.retry[ident] = now + 300
             return
         if self.state.get('map_due') and now >= self.retry.get('map', 0):
             try:
@@ -183,6 +274,7 @@ class Daily:
 
 def main():
     os.umask(0o077)
+    os.environ['HF_HUB_OFFLINE'] = '1'
     vault = Path(sys.argv[1]).resolve()
     if not (vault/'.obsidian').is_dir():
         raise ValueError('Invalid vault')

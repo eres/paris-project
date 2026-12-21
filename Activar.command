@@ -3,8 +3,10 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 old="$HOME/dev/paris-project-watchdog"
+if [[ ! -x "$old/.venv/bin/python" ]]; then old="$HOME/dev/notre-paris-agent"; fi
 python="$old/.venv/bin/python"
 vault="$HOME/Documents/Obsidian Vault/Notre-Paris"
+if [[ ! -d "$vault/.obsidian" ]]; then vault="$HOME/Documents/Obsidian Vaults/Notre-Paris"; fi
 parent="3ccf9bd4-a7ae-8157-b497-fb287db20c8a"
 support="$HOME/Library/Application Support/NotreParis"
 [[ -x "$python" && -d "$vault/.obsidian" ]] || { echo 'Revisa la ruta de Python o de la bóveda.'; exit 1; }
@@ -26,6 +28,8 @@ else
 fi
 dest=$(mktemp -d "$support/release.XXXXXXXX")
 cp ./*.py "$dest/"
+swiftc French.swift -o "$dest/french"
+echo 'La table est vide. Il y a une fenêtre.' | "$dest/french"
 if [[ -f "$old/.env" ]]; then install -m 600 "$old/.env" "$dest/.env"; fi
 export NOTRE_PARIS_PARENT="$parent"
 "$python" activate.py "$dest" "$vault"

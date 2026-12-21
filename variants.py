@@ -1,5 +1,6 @@
 """Optional, reversible separation of legacy translations. No deletion or merging."""
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -20,14 +21,18 @@ def fingerprints(vault):
             for p,canonical,_ in inventory(vault)}
 
 
-def archive(vault, backup, verified=None):
+def archive(vault, backup, verified):
+    if not isinstance(verified, dict):
+        raise ValueError("Missing verified inventory")
     for source,canonical,same in list(inventory(vault)):
         data = source.read_bytes()
-        if verified is not None and verified.get(source.name) != [
+        if verified.get(source.name) != [
                 digest(data), digest(canonical.read_bytes())]:
             print('Pendiente de revisión',source.name)
             continue
         dest = vault/'08 Archive'/'Variantes FR'/source.name
+        if dest.parent.resolve() != vault.resolve()/'08 Archive'/'Variantes FR':
+            raise ValueError('Unsafe archive path')
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(dest)
         copy = backup/digest(data)/source.name
@@ -35,7 +40,13 @@ def archive(vault, backup, verified=None):
         if source.read_bytes()!=copy.read_bytes():
             raise ValueError('Source changed')
         dest.parent.mkdir(parents=True,exist_ok=True)
-        source.rename(dest)
+        if verified[source.name] != [digest(source.read_bytes()),digest(canonical.read_bytes())]:
+            raise ValueError('Variants changed during backup')
+        # Exclusive hard link prevents overwriting a concurrent destination.
+        os.link(source, dest)
+        if not source.samefile(dest) or dest.read_bytes() != copy.read_bytes():
+            raise ValueError('Archive conflict')
+        source.unlink()
         print('Archivada',dest.name,'idéntica' if same else 'variante',canonical.name)
 
 

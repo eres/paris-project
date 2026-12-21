@@ -3,14 +3,14 @@ from unittest.mock import patch
 import os
 from daily import Daily
 from test_daily import Fixture
-from variants import archive
+from variants import archive, fingerprints
 
 
 class Flow(Fixture):
     def test_archive_both_variants(self):
         extra = self.fr.with_name('Café.fr.md')
         extra.write_text('Autre')
-        archive(self.root,self.home)
+        archive(self.root,self.home,fingerprints(self.root))
         self.assertEqual(self.fr.read_text(),'Ancien')
         self.assertEqual((self.root/'08 Archive/Variantes FR'/extra.name).read_text(),'Autre')
 
