@@ -9,6 +9,8 @@ parent="3ccf9bd4-a7ae-8157-b497-fb287db20c8a"
 support="$HOME/Library/Application Support/NotreParis"
 [[ -x "$python" && -d "$vault/.obsidian" ]] || { echo 'Revisa la ruta de Python o de la bóveda.'; exit 1; }
 "$python" -m unittest discover -s tests -q >/dev/null
+echo "Comprobando el modelo local con una nota temporal…"
+"$python" preflight.py
 mkdir -p "$support" "$HOME/Library/Logs/NotreParis"
 if ! security find-generic-password -a "$parent" -s NotreParis.Notion &>/dev/null; then
   echo 'Para publicar desde Python, conecta una integración de Notion con la página Notes (leer, insertar y actualizar).'
@@ -27,3 +29,6 @@ cp ./*.py "$dest/"
 if [[ -f "$old/.env" ]]; then install -m 600 "$old/.env" "$dest/.env"; fi
 export NOTRE_PARIS_PARENT="$parent"
 "$python" activate.py "$dest" "$vault"
+if [[ -f .verified-variants.json ]]; then
+  "$python" variants.py "$vault" --archive-verified
+fi

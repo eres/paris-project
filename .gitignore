@@ -12,3 +12,6 @@ tests/fixtures/vault/10 Literary Map/
 tests/fixtures/vault/11 Proofread/
 tests/fixtures/vault/12 French/
 tests/fixtures/vault/13 Editorial Review/
+
+# Local verification of legacy French variants
+.verified-variants.json
