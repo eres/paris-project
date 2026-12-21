@@ -13,6 +13,7 @@ import unicodedata
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from publish import Notion, body
 from watch_vault import WATCH_DIRS, get_note_status, VaultHandler
 
 ROOT = Path(__file__).resolve().parent
@@ -81,7 +82,9 @@ class Daily:
             sig = digest(p.read_bytes())
             row = self.notes.setdefault(ident, {})
             if row.get('status') != status:
+                binding = {k:row[k] for k in ('page','creating','published') if k in row}
                 row.clear()
+                row.update(binding)
                 row.update(status=status, sig=sig)
                 if status in ('done', 'ready_for_review') and not (
                         initial and status == 'done' and target(self.vault, p.stem).exists()):
@@ -111,7 +114,9 @@ class Daily:
                 raise ValueError('Empty output or source changed')
             if (out.read_bytes() if out.exists() else None) != old:
                 raise ValueError('French version changed during translation')
+            body(data)
             if old is not None:
+                row.setdefault('published',digest(old))
                 atomic(self.home/'versions'/digest(old)/out.name, old)
             atomic(out, data)
             row['fr'] = digest(data)
@@ -133,12 +138,29 @@ class Daily:
                 if job == 'review':
                     if not self.review.run_review_pipeline(p):
                         raise RuntimeError('Review failed')
+                elif job == 'publish':
+                    out = target(self.vault, p.stem)
+                    data = out.read_bytes()
+                    if digest(data) != row['fr']:
+                        raise ValueError('French version edited; check before publishing')
+                    previous = None
+                    if row.get('published'):
+                        old = self.home/'versions'/row['published']/out.name
+                        previous = body(old.read_bytes())
+                    parent = os.environ.get('NOTRE_PARIS_PARENT')
+                    if not parent:
+                        raise RuntimeError('Notion not configured')
+                    Notion(parent).sync(p.stem, body(data), previous, row, self.save)
+                    row['published'] = row['fr']
                 elif job == 'translate':
                     self.translate(p, row)
                     self.state['map_due'] = True
                 else:
                     raise ValueError('Unknown job')
-                row.pop('job')
+                if job == 'translate':
+                    row['job'] = 'publish'
+                else:
+                    row.pop('job')
                 self.save()
                 logging.info('%s complete %s', job, ident)
             except Exception:
@@ -168,6 +190,9 @@ def main():
         logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s',
                             handlers=[RotatingFileHandler(home/'daily.log', maxBytes=1000000, backupCount=4)])
         service = Daily(vault, home)
+        service.scan(time.time())
+        if os.environ.get('NP_READY'):
+            atomic(Path(os.environ['NP_READY']),b'OK')
         logging.info('Started')
         while True:
             try:

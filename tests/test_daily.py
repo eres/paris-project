@@ -46,7 +46,7 @@ class Stable(Fixture):
                 raise RuntimeError()
         with patch('daily.subprocess.run',side_effect=fake) as run:
             self.d.tick(9)
-            with self.assertLogs(level='ERROR'):
+            with self.assertLogs(level="ERROR"):
                 Daily(self.root,self.home).tick(10)
             self.assertEqual(sum('--output' in c.args[0] for c in run.call_args_list),1)
         self.assertEqual(self.fr.read_text(),'Nouveau')
